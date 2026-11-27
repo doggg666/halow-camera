@@ -123,7 +123,9 @@ void app_wlan_init(void)
     }
 }
 
-void app_wlan_start(void)
+#define APP_WLAN_CONNECT_TIMEOUT_MS 30000
+
+bool app_wlan_start(void)
 {
     enum mmwlan_status status;
 
@@ -136,14 +138,22 @@ void app_wlan_start(void)
     printf("This may take some time (~30 seconds)\n");
 
     status = mmwlan_sta_enable(&sta_args, sta_status_callback);
-    MMOSAL_ASSERT(status == MMWLAN_SUCCESS);
+    if (status != MMWLAN_SUCCESS) {
+        printf("Unable to start HaLow station: %d\n", status);
+        return false;
+    }
 
     /* Wait for link status callback.
     * Use a binary semaphore to block us until Link is up.
     */
-    mmosal_semb_wait(link_established, UINT32_MAX);
+    if (!mmosal_semb_wait(link_established, APP_WLAN_CONNECT_TIMEOUT_MS)) {
+        printf("HaLow link not established after %u ms; will retry\n",
+               (unsigned)APP_WLAN_CONNECT_TIMEOUT_MS);
+        return false;
+    }
 
     /* Wi-Fi link is now established, return to caller */
+    return true;
 }
 
 void app_wlan_stop(void)

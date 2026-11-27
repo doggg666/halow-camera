@@ -2,7 +2,7 @@
 
 Seeed XIAO ESP32-S3 Sense camera node with a Wio-WM6108 Wi-Fi HaLow module. Based on Seeed's [mm-iot-esp32](https://github.com/Seeed-Studio/mm-iot-esp32) `web_camera_serve` example, pinned to commit `b8b7452ddbe2cc9b7a4d94e22ae6f4653c596821`.
 
-The OV3660 camera was confirmed on the test board by sensor PID `0x3660`. The page at `http://CAMERA-IP/` shows the live feed, received bitrate, peak bitrate, frame rate, and a selector for 320 × 240 or 640 × 480. The direct MJPEG endpoint is `http://CAMERA-IP:81/stream`; it also accepts `?size=qvga` or `?size=vga`.
+The OV3660 camera was confirmed on the test board by sensor PID `0x3660`. The page at `http://CAMERA-IP/` shows the live feed, received bitrate, peak bitrate, frame rate, and a selector for 320 × 240, 640 × 480, or 1024 × 768. The direct MJPEG endpoint is `http://CAMERA-IP:81/stream`; it also accepts `?size=qvga`, `?size=vga`, or `?size=xga`.
 
 ## Get the source
 
@@ -39,7 +39,7 @@ Send time includes TCP and receiver effects. Compare results at the intended
 camera location with representative lighting and motion.
 
 Direct stream requests accept `fps=1..30`, `quality=10..40`, and
-`adaptive=0` or `adaptive=1`, in addition to `size=qvga` or `size=vga`.
+`adaptive=0` or `adaptive=1`, in addition to `size=qvga`, `size=vga`, or `size=xga`.
 For example, use `http://CAMERA-IP:81/stream?size=qvga&fps=10&quality=15&adaptive=1`.
 The default is 10 fps, quality 15, and adaptation disabled.
 
@@ -48,6 +48,13 @@ the XIAO ESP32-S3 Sense expansion board. Audio uses the onboard PDM microphone
 on GPIO 41/42 and streams as 16 kHz, 16-bit mono PCM alongside the camera feed.
 Browsers require a user click before playing audio. One audio listener can be
 connected at a time.
+
+The portal prompts for a password before showing camera controls or starting
+video/audio streams. Sign in with the initial password `halow123`; the first
+login then requires registering a new password before opening the dashboard.
+Later password changes are available in the portal's **Portal password**
+section. The password is saved in NVS and survives reboots and firmware
+updates. The portal currently uses HTTP, so use it only on a trusted network.
 
 To compare radio power use and performance, optionally define
 `HALOW_POWER_SAVE` as 0 or 1 in `local_config.h` and rebuild. When omitted,

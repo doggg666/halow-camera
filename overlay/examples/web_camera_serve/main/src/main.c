@@ -44,6 +44,8 @@
 #include "esp_timer.h"
 #include "esp_private/esp_clk.h"
 #include "esp_http_server.h"
+#include "nvs.h"
+#include "nvs_flash.h"
 
 #if __has_include("local_config.h")
 #include "local_config.h"
@@ -57,8 +59,16 @@
 #define CAMERA_PROBE_ONLY 1
 #endif
 
+#ifndef PORTAL_DEFAULT_PASSWORD
+#define PORTAL_DEFAULT_PASSWORD "halow123"
+#endif
+
+#define PORTAL_PASSWORD_MAX_LEN 63
+#define PORTAL_SESSION_TOKEN_LEN 32
+
 static SemaphoreHandle_t sensor_lock;
 static SemaphoreHandle_t audio_client_lock;
+static SemaphoreHandle_t auth_lock;
 static i2s_chan_handle_t microphone_rx;
 static portMUX_TYPE stats_lock = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t last_frame_bytes;
@@ -70,6 +80,258 @@ static uint8_t connected_bssid[MMWLAN_MAC_ADDR_LEN];
 static uint32_t observed_frequency_hz;
 static uint8_t observed_channel;
 static uint8_t observed_width_mhz;
+static char portal_password[PORTAL_PASSWORD_MAX_LEN + 1] = PORTAL_DEFAULT_PASSWORD;
+static char portal_session_token[PORTAL_SESSION_TOKEN_LEN + 1];
+static bool portal_password_setup_required;
+
+static bool portal_setup_is_required(void)
+{
+    bool required = false;
+    if (auth_lock != NULL && xSemaphoreTake(auth_lock, portMAX_DELAY) == pdTRUE) {
+        required = portal_password_setup_required;
+        xSemaphoreGive(auth_lock);
+    }
+    return required;
+}
+
+static bool portal_request_is_authenticated(httpd_req_t *req)
+{
+    char cookie[160];
+    char session_token[PORTAL_SESSION_TOKEN_LEN + 1] = {0};
+    if (httpd_req_get_hdr_value_str(req, "Cookie", cookie, sizeof(cookie)) != ESP_OK) return false;
+
+    const char *entry = cookie;
+    while (*entry != '\0') {
+        while (*entry == ' ' || *entry == ';') entry++;
+        if (strncmp(entry, "halow_session=", 14) == 0) {
+            entry += 14;
+            size_t length = 0;
+            while (entry[length] != '\0' && entry[length] != ';' && length < sizeof(session_token) - 1) {
+                session_token[length] = entry[length];
+                length++;
+            }
+            session_token[length] = '\0';
+            break;
+        }
+        while (*entry != '\0' && *entry != ';') entry++;
+    }
+
+    bool matches = false;
+    if (auth_lock != NULL && xSemaphoreTake(auth_lock, portMAX_DELAY) == pdTRUE) {
+        unsigned difference = 0;
+        for (size_t i = 0; i < PORTAL_SESSION_TOKEN_LEN; i++) {
+            difference |= (unsigned char)session_token[i] ^ (unsigned char)portal_session_token[i];
+        }
+        matches = difference == 0 && portal_session_token[0] != '\0';
+        xSemaphoreGive(auth_lock);
+    }
+    return matches;
+}
+
+static esp_err_t require_portal_login(httpd_req_t *req)
+{
+    bool authenticated = portal_request_is_authenticated(req);
+    if (!authenticated) {
+        httpd_resp_set_status(req, "401 Unauthorized");
+    } else if (portal_setup_is_required()) {
+        httpd_resp_set_status(req, "428 Precondition Required");
+    } else {
+        return ESP_OK;
+    }
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_sendstr(req, authenticated
+                       ? "{\"error\":\"password setup required\"}"
+                       : "{\"error\":\"login required\"}");
+    return ESP_FAIL;
+}
+
+static esp_err_t require_portal_session(httpd_req_t *req)
+{
+    if (portal_request_is_authenticated(req)) return ESP_OK;
+    httpd_resp_set_status(req, "401 Unauthorized");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_sendstr(req, "login required");
+    return ESP_FAIL;
+}
+
+static esp_err_t receive_password_body(httpd_req_t *req, char *password, size_t capacity)
+{
+    if (req->content_len == 0 || req->content_len >= capacity) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid password length");
+        return ESP_FAIL;
+    }
+    size_t received = 0;
+    while (received < req->content_len) {
+        int count = httpd_req_recv(req, password + received, req->content_len - received);
+        if (count <= 0) {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Incomplete request body");
+            return ESP_FAIL;
+        }
+        received += (size_t)count;
+    }
+    password[received] = '\0';
+    return ESP_OK;
+}
+
+static void create_portal_session_token(void)
+{
+    uint8_t random_token[PORTAL_SESSION_TOKEN_LEN / 2];
+    static const char hex[] = "0123456789abcdef";
+    esp_fill_random(random_token, sizeof(random_token));
+    if (auth_lock == NULL || xSemaphoreTake(auth_lock, portMAX_DELAY) != pdTRUE) return;
+    for (size_t i = 0; i < sizeof(random_token); i++) {
+        portal_session_token[i * 2] = hex[random_token[i] >> 4];
+        portal_session_token[i * 2 + 1] = hex[random_token[i] & 0x0f];
+    }
+    portal_session_token[PORTAL_SESSION_TOKEN_LEN] = '\0';
+    xSemaphoreGive(auth_lock);
+}
+
+static void clear_portal_session(void)
+{
+    if (auth_lock == NULL || xSemaphoreTake(auth_lock, portMAX_DELAY) != pdTRUE) return;
+    portal_session_token[0] = '\0';
+    xSemaphoreGive(auth_lock);
+}
+
+static esp_err_t init_portal_password(void)
+{
+    esp_err_t result = nvs_flash_init();
+    if (result != ESP_OK && result != ESP_ERR_INVALID_STATE) return result;
+
+    nvs_handle_t handle;
+    result = nvs_open("portal", NVS_READWRITE, &handle);
+    if (result != ESP_OK) return result;
+    size_t length = sizeof(portal_password);
+    result = nvs_get_str(handle, "password", portal_password, &length);
+    if (result == ESP_ERR_NVS_NOT_FOUND) {
+        result = nvs_set_str(handle, "password", portal_password);
+        if (result == ESP_OK) result = nvs_set_u8(handle, "password_ready", 0);
+        if (result == ESP_OK) result = nvs_commit(handle);
+        if (result == ESP_OK) portal_password_setup_required = true;
+    } else if (result == ESP_OK && (length < 9 || length > sizeof(portal_password))) {
+        result = ESP_ERR_INVALID_SIZE;
+    } else if (result == ESP_OK) {
+        uint8_t ready = 0;
+        esp_err_t ready_result = nvs_get_u8(handle, "password_ready", &ready);
+        if (ready_result == ESP_ERR_NVS_NOT_FOUND) {
+            /* Upgrade from firmware that stored a changed password without a setup flag. */
+            ready = strcmp(portal_password, PORTAL_DEFAULT_PASSWORD) == 0 ? 0 : 1;
+            ready_result = nvs_set_u8(handle, "password_ready", ready);
+            if (ready_result == ESP_OK) ready_result = nvs_commit(handle);
+        }
+        if (ready_result != ESP_OK) result = ready_result;
+        else portal_password_setup_required = ready == 0;
+    }
+    nvs_close(handle);
+    return result;
+}
+
+static esp_err_t auth_status_handler(httpd_req_t *req)
+{
+    if (!portal_request_is_authenticated(req)) {
+        httpd_resp_set_status(req, "401 Unauthorized");
+        httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+        return httpd_resp_sendstr(req, "login required");
+    }
+    if (portal_setup_is_required()) {
+        httpd_resp_set_status(req, "428 Precondition Required");
+        httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+        return httpd_resp_sendstr(req, "password setup required");
+    }
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_status(req, "204 No Content");
+    return httpd_resp_send(req, NULL, 0);
+}
+
+static esp_err_t login_handler(httpd_req_t *req)
+{
+    char password[PORTAL_PASSWORD_MAX_LEN + 1];
+    if (receive_password_body(req, password, sizeof(password)) != ESP_OK) return ESP_FAIL;
+
+    char expected[sizeof(portal_password)];
+    if (auth_lock == NULL || xSemaphoreTake(auth_lock, portMAX_DELAY) != pdTRUE) return ESP_FAIL;
+    memcpy(expected, portal_password, sizeof(expected));
+    xSemaphoreGive(auth_lock);
+    if (strcmp(password, expected) != 0) {
+        httpd_resp_set_status(req, "401 Unauthorized");
+        return httpd_resp_sendstr(req, "Incorrect password");
+    }
+    create_portal_session_token();
+    char token[PORTAL_SESSION_TOKEN_LEN + 1];
+    if (auth_lock == NULL || xSemaphoreTake(auth_lock, portMAX_DELAY) != pdTRUE) return ESP_FAIL;
+    memcpy(token, portal_session_token, sizeof(token));
+    xSemaphoreGive(auth_lock);
+    char set_cookie[112];
+    snprintf(set_cookie, sizeof(set_cookie),
+             "halow_session=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400", token);
+    httpd_resp_set_hdr(req, "Set-Cookie", set_cookie);
+    httpd_resp_set_status(req, "204 No Content");
+    return httpd_resp_send(req, NULL, 0);
+}
+
+static esp_err_t logout_handler(httpd_req_t *req)
+{
+    clear_portal_session();
+    httpd_resp_set_hdr(req, "Set-Cookie", "halow_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0");
+    httpd_resp_set_status(req, "204 No Content");
+    return httpd_resp_send(req, NULL, 0);
+}
+
+static esp_err_t password_handler(httpd_req_t *req)
+{
+    if (require_portal_session(req) != ESP_OK) return ESP_FAIL;
+    char password[PORTAL_PASSWORD_MAX_LEN + 1];
+    if (receive_password_body(req, password, sizeof(password)) != ESP_OK) return ESP_FAIL;
+    size_t length = strlen(password);
+    if (length < 8) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Password must be at least 8 characters");
+        return ESP_FAIL;
+    }
+
+    nvs_handle_t handle;
+    esp_err_t result = nvs_open("portal", NVS_READWRITE, &handle);
+    if (result == ESP_OK) {
+        result = nvs_set_str(handle, "password", password);
+        if (result == ESP_OK) result = nvs_set_u8(handle, "password_ready", 1);
+        if (result == ESP_OK) result = nvs_commit(handle);
+        nvs_close(handle);
+    }
+    if (result != ESP_OK) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Could not save password");
+        return result;
+    }
+    if (auth_lock != NULL && xSemaphoreTake(auth_lock, portMAX_DELAY) == pdTRUE) {
+        memcpy(portal_password, password, length + 1);
+        portal_password_setup_required = false;
+        portal_session_token[0] = '\0';
+        xSemaphoreGive(auth_lock);
+    }
+    httpd_resp_set_hdr(req, "Set-Cookie", "halow_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0");
+    httpd_resp_set_status(req, "204 No Content");
+    return httpd_resp_send(req, NULL, 0);
+}
+
+static void set_stream_cors_headers(httpd_req_t *req, char *origin, size_t origin_capacity)
+{
+    char host[96], expected_origin[108];
+    if (httpd_req_get_hdr_value_str(req, "Origin", origin, origin_capacity) != ESP_OK ||
+        httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) != ESP_OK) return;
+    if (host[0] == '[') {
+        char *bracket = strchr(host, ']');
+        if (bracket != NULL) bracket[1] = '\0';
+    } else {
+        char *colon = strrchr(host, ':');
+        if (colon != NULL) *colon = '\0';
+    }
+    snprintf(expected_origin, sizeof(expected_origin), "http://%s", host);
+    if (strcmp(origin, expected_origin) == 0) {
+        httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", origin);
+        httpd_resp_set_hdr(req, "Access-Control-Allow-Credentials", "true");
+        httpd_resp_set_hdr(req, "Vary", "Origin");
+    }
+}
 
 static void channel_scan_result(const struct mmwlan_scan_result *result, void *arg)
 {
@@ -124,6 +386,7 @@ extern const unsigned char portal_html_end[] asm("_binary_portal_html_end");
 #define CONFIG_XCLK_FREQ 10000000
 #define AUDIO_SAMPLE_RATE 16000
 #define AUDIO_BUFFER_BYTES 1024
+#define CAMERA_JPEG_BUFFER_BYTES (2U * 1024U * 1024U)
 
 static esp_err_t init_microphone(void)
 {
@@ -150,8 +413,17 @@ static esp_err_t init_microphone(void)
 
 static esp_err_t audio_stream_handler(httpd_req_t *req)
 {
+    char cors_origin[112] = {0};
+    if (require_portal_login(req) != ESP_OK) return ESP_FAIL;
+    set_stream_cors_headers(req, cors_origin, sizeof(cors_origin));
+    if (microphone_rx == NULL) {
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        httpd_resp_send(req, "Microphone unavailable", HTTPD_RESP_USE_STRLEN);
+        return ESP_FAIL;
+    }
     if (xSemaphoreTake(audio_client_lock, 0) != pdTRUE) {
-        httpd_resp_send_err(req, HTTPD_503_SERVICE_UNAVAILABLE, "Audio stream already in use");
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        httpd_resp_send(req, "Audio stream already in use", HTTPD_RESP_USE_STRLEN);
         return ESP_FAIL;
     }
 
@@ -205,9 +477,11 @@ static esp_err_t init_camera(void)
         .ledc_channel = LEDC_CHANNEL_0,
 
         .pixel_format = PIXFORMAT_JPEG,
-        .frame_size = FRAMESIZE_VGA,
+        .frame_size = CAMERA_FRAME_SIZE,
 
         .jpeg_quality = 10,
+        /* Frame size can change after init; reserve for XGA JPEGs up front. */
+        .jpeg_buffer_size = CAMERA_JPEG_BUFFER_BYTES,
         .fb_count = 1,
         .grab_mode = CAMERA_GRAB_WHEN_EMPTY};//CAMERA_GRAB_LATEST. Sets when buffers should be filled
     esp_err_t err = esp_camera_init(&camera_config);
@@ -240,6 +514,8 @@ static esp_err_t init_camera(void)
 
 
 esp_err_t jpg_stream_httpd_handler(httpd_req_t *req){
+    char cors_origin[112] = {0};
+    if (require_portal_login(req) != ESP_OK) return ESP_FAIL;
     char query[160] = {0};
     char size[12];
     char value[16];
@@ -251,8 +527,9 @@ esp_err_t jpg_stream_httpd_handler(httpd_req_t *req){
         httpd_query_key_value(query, "size", size, sizeof(size)) == ESP_OK) {
         if (strcmp(size, "qvga") == 0) requested_size = FRAMESIZE_QVGA;
         else if (strcmp(size, "vga") == 0) requested_size = FRAMESIZE_VGA;
+        else if (strcmp(size, "xga") == 0) requested_size = FRAMESIZE_XGA;
         else {
-            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Use size=qvga or size=vga");
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Use size=qvga, size=vga, or size=xga");
             return ESP_FAIL;
         }
     }
@@ -297,8 +574,12 @@ esp_err_t jpg_stream_httpd_handler(httpd_req_t *req){
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Camera resolution change failed");
         return ESP_FAIL;
     }
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-    ESP_LOGI(TAG, "Stream resolution: %s", requested_size == FRAMESIZE_VGA ? "640x480" : "320x240");
+    set_stream_cors_headers(req, cors_origin, sizeof(cors_origin));
+    const char *resolution_name = "configured";
+    if (requested_size == FRAMESIZE_QVGA) resolution_name = "320x240";
+    else if (requested_size == FRAMESIZE_VGA) resolution_name = "640x480";
+    else if (requested_size == FRAMESIZE_XGA) resolution_name = "1024x768";
+    ESP_LOGI(TAG, "Stream resolution: %s", resolution_name);
     const int64_t budget_us = 1000000 / fps_limit;
     esp_err_t res = httpd_resp_set_type(req, stream_content_type);
     if (res != ESP_OK) {
@@ -396,6 +677,7 @@ static esp_err_t portal_handler(httpd_req_t *req)
 
 static esp_err_t stats_handler(httpd_req_t *req)
 {
+    if (require_portal_login(req) != ESP_OK) return ESP_FAIL;
     uint32_t frame_bytes, send_ms, frequency_hz;
     uint8_t channel, width_mhz;
     int quality;
@@ -455,6 +737,7 @@ static esp_err_t stats_handler(httpd_req_t *req)
 
 static esp_err_t controls_handler(httpd_req_t *req)
 {
+    if (require_portal_login(req) != ESP_OK) return ESP_FAIL;
     sensor_t *sensor = esp_camera_sensor_get();
     if (sensor == NULL) {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Camera unavailable");
@@ -538,6 +821,30 @@ static const httpd_uri_t stats_uri = {
     .handler = stats_handler
 };
 
+static const httpd_uri_t auth_status_uri = {
+    .uri = "/auth",
+    .method = HTTP_GET,
+    .handler = auth_status_handler
+};
+
+static const httpd_uri_t login_uri = {
+    .uri = "/login",
+    .method = HTTP_POST,
+    .handler = login_handler
+};
+
+static const httpd_uri_t logout_uri = {
+    .uri = "/logout",
+    .method = HTTP_POST,
+    .handler = logout_handler
+};
+
+static const httpd_uri_t password_uri = {
+    .uri = "/password",
+    .method = HTTP_POST,
+    .handler = password_handler
+};
+
 static const httpd_uri_t portal_uri = {
     .uri = "/",
     .method = HTTP_GET,
@@ -559,28 +866,50 @@ httpd_handle_t setup_server(void)
 {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.max_open_sockets = 5;
+    config.max_uri_handlers = 12;
     config.lru_purge_enable = true;
     httpd_handle_t stream_httpd = NULL;
     httpd_handle_t portal_httpd = NULL;
+    httpd_handle_t audio_httpd = NULL;
 
-    if (httpd_start(&portal_httpd, &config) != ESP_OK ||
+    if (httpd_start(&portal_httpd, &config) != ESP_OK) {
+        return NULL;
+    }
+    if (
         httpd_register_uri_handler(portal_httpd, &portal_uri) != ESP_OK ||
+        httpd_register_uri_handler(portal_httpd, &auth_status_uri) != ESP_OK ||
+        httpd_register_uri_handler(portal_httpd, &login_uri) != ESP_OK ||
+        httpd_register_uri_handler(portal_httpd, &logout_uri) != ESP_OK ||
+        httpd_register_uri_handler(portal_httpd, &password_uri) != ESP_OK ||
         httpd_register_uri_handler(portal_httpd, &stats_uri) != ESP_OK ||
         httpd_register_uri_handler(portal_httpd, &controls_get_uri) != ESP_OK ||
         httpd_register_uri_handler(portal_httpd, &controls_post_uri) != ESP_OK) {
-        return NULL;
+        goto fail;
     }
     config.server_port++;
     config.ctrl_port++;
-    if (httpd_start(&stream_httpd, &config) != ESP_OK ||
-        httpd_register_uri_handler(stream_httpd, &uri_get) != ESP_OK ||
-        httpd_register_uri_handler(stream_httpd, &audio_uri) != ESP_OK) {
-        if (stream_httpd) httpd_stop(stream_httpd);
-        httpd_stop(portal_httpd);
-        return NULL;
+    if (httpd_start(&stream_httpd, &config) != ESP_OK) {
+        goto fail;
+    }
+    if (httpd_register_uri_handler(stream_httpd, &uri_get) != ESP_OK) {
+        goto fail;
+    }
+    config.server_port++;
+    config.ctrl_port++;
+    if (httpd_start(&audio_httpd, &config) != ESP_OK) {
+        goto fail;
+    }
+    if (httpd_register_uri_handler(audio_httpd, &audio_uri) != ESP_OK) {
+        goto fail;
     }
 
     return stream_httpd;
+
+fail:
+    if (audio_httpd != NULL) httpd_stop(audio_httpd);
+    if (stream_httpd != NULL) httpd_stop(stream_httpd);
+    if (portal_httpd != NULL) httpd_stop(portal_httpd);
+    return NULL;
 }
 
 /**
@@ -593,7 +922,8 @@ void app_main(void)
     
     sensor_lock = xSemaphoreCreateMutex();
     audio_client_lock = xSemaphoreCreateMutex();
-    if (sensor_lock == NULL || audio_client_lock == NULL) {
+    auth_lock = xSemaphoreCreateMutex();
+    if (sensor_lock == NULL || audio_client_lock == NULL || auth_lock == NULL) {
         ESP_LOGE(TAG, "Unable to create device locks");
         return;
     }
@@ -609,14 +939,20 @@ void app_main(void)
     ESP_LOGI(TAG, "Camera probe-only build; HaLow is not started");
     return;
 #else
-    /* Initialize and connect to Wi-Fi HaLow; blocks until connected. */
+    /* Start the HTTP servers before joining HaLow so clients can connect as soon as the
+     * station receives an address. Audio has its own server because video streams are long-lived. */
     app_wlan_init();
-    app_wlan_start();
+
+    err = init_portal_password();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Unable to initialize portal password storage: %s; using default password until reboot",
+                 esp_err_to_name(err));
+    }
 
     err = init_microphone();
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "PDM microphone initialization failed: %s", esp_err_to_name(err));
-        return;
+        ESP_LOGW(TAG, "PDM microphone unavailable; camera will run without audio: %s",
+                 esp_err_to_name(err));
     }
     
     esp_event_loop_create_default(); //httpd use event loop
@@ -627,6 +963,10 @@ void app_main(void)
         return;
     }
     ESP_LOGI(TAG, "ESP32 CAM Web Server is up and running\n");
+
+    while (!app_wlan_start()) {
+        vTaskDelay(pdMS_TO_TICKS(5000));
+    }
     start_channel_scan();
     
     while(1) {
