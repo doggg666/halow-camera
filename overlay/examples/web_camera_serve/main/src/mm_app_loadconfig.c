@@ -14,6 +14,7 @@
  * functions if none of the settings are available in config store.
  */
 
+#include <string.h>
 #include "mmwlan.h"
 #include "mmipal.h"
 #include "mmosal.h"
@@ -145,8 +146,10 @@ const struct mmwlan_s1g_channel_list* load_channel_list(void)
 void load_mmwlan_sta_args(struct mmwlan_sta_args *sta_config)
 {
     /* Load SSID */
-    (void)mmosal_safer_strcpy((char*)sta_config->ssid, HALOW_SSID, sizeof(sta_config->ssid));
-    sta_config->ssid_len = strlen((char*)sta_config->ssid);
+    _Static_assert(sizeof(HALOW_SSID) - 1 <= MMWLAN_SSID_MAXLEN, "SSID exceeds 32 bytes");
+    _Static_assert(sizeof(HALOW_PASSPHRASE) - 1 <= MMWLAN_PASSPHRASE_MAXLEN, "Passphrase is too long");
+    sta_config->ssid_len = sizeof(HALOW_SSID) - 1;
+    memcpy(sta_config->ssid, HALOW_SSID, sta_config->ssid_len);
 
     /* Load password */
     (void)mmosal_safer_strcpy(sta_config->passphrase, HALOW_PASSPHRASE,
@@ -159,4 +162,11 @@ void load_mmwlan_sta_args(struct mmwlan_sta_args *sta_config)
 
 void load_mmwlan_settings(void)
 {
+#ifdef HALOW_POWER_SAVE
+    enum mmwlan_ps_mode mode = HALOW_POWER_SAVE ? MMWLAN_PS_ENABLED : MMWLAN_PS_DISABLED;
+    enum mmwlan_status status = mmwlan_set_power_save_mode(mode);
+    if (status != MMWLAN_SUCCESS) {
+        printf("Unable to set HaLow power save mode: %d\n", status);
+    }
+#endif
 }

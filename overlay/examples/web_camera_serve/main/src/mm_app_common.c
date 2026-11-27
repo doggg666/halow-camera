@@ -175,7 +175,6 @@ void app_wlan_arp_send(void)
         if (status != MMWLAN_SUCCESS)
         {
             printf("TX failed with status %d\n", status);
-            MMOSAL_ASSERT(false);
         }
     }
 }

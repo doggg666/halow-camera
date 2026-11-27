@@ -5,116 +5,356 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>HaLow Camera</title>
   <style>
-    :root { font-family: Arial, sans-serif; color: #202124; background: #f8fafd; }
+    :root {
+      color-scheme: dark; font-family: system-ui, sans-serif;
+      --page: #0b1018; --surface: #111a23; --panel: #192631;
+      --ink: #edf5f5; --muted: #a9bdc6; --line: #344753; --accent: #8ce0c8;
+      color: var(--ink); background: var(--page);
+    }
     * { box-sizing: border-box; }
     body { margin: 0; padding: 24px; }
-    main { max-width: 900px; margin: auto; }
-    h1 { font-size: 24px; margin: 0 0 16px; font-weight: 600; }
-    .card { background: white; border: 1px solid #dadce0; border-radius: 20px; overflow: hidden; box-shadow: 0 3px 12px #20212412; }
-    .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; padding: 16px 20px; }
-    .toolbar label { font-weight: 600; }
-    select { border: 1px solid #dadce0; border-radius: 10px; padding: 10px; background: white; color: #202124; font-size: 15px; }
-    .status { margin-left: auto; color: #5f6368; }
-    .status.live { color: #188038; }
-    .view { min-height: 240px; background: #202124; display: grid; place-items: center; }
-    img { display: block; width: 100%; height: auto; max-height: 75vh; object-fit: contain; }
-    .metrics { display: flex; gap: 32px; flex-wrap: wrap; padding: 18px 20px; }
-    .metric strong { display: block; color: #1a73e8; font-size: 21px; margin-top: 5px; }
-    .metric span { font-size: 13px; color: #5f6368; }
-    .note { margin: 14px 2px; color: #5f6368; font-size: 13px; }
+    main {
+      max-width: 1000px; margin: auto; background: var(--surface);
+      border: 1px solid var(--line); border-radius: 16px;
+    }
+    h1, h2 { margin: 0; line-height: 1.25; }
+    h1 { font-size: 21px; font-weight: 650; letter-spacing: -0.025em; }
+    h2 { font-size: 15px; font-weight: 650; }
+    .page-header {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 8px 16px; padding: 16px 20px; border-bottom: 1px solid var(--line);
+    }
+    .status { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: 13px; }
+    .status::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+    .status.live { color: var(--accent); }
+    .content { display: grid; gap: 12px; padding: 16px 18px; }
+    .link-status, .diagnostics { background: var(--panel); border-radius: 12px; padding: 14px; }
+    .link-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-top: 11px; }
+    .metric { display: grid; gap: 3px; }
+    .metric span { color: var(--muted); font-size: 13px; }
+    .metric strong { color: var(--accent); font-size: 19px; font-variant-numeric: tabular-nums; }
+    .overview { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(210px, 1fr); gap: 12px; align-items: start; }
+    .view {
+      position: relative; overflow: hidden; border-radius: 12px;
+      aspect-ratio: 4 / 3; background: #05080d; display: grid; place-items: center;
+    }
+    .view img { display: block; width: 100%; height: 100%; object-fit: contain; }
+    .view-caption {
+      position: absolute; inset: auto 10px 10px; display: flex; justify-content: space-between;
+      gap: 8px; pointer-events: none; font: 12px/1.2 ui-monospace, monospace;
+    }
+    .view-caption span { background: #101922; color: var(--ink); border-radius: 5px; padding: 5px 7px; }
+    .details-list { margin: 9px 0 0; }
+    .details-list div {
+      display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+      padding: 6px 0; border-top: 1px solid var(--line); font-size: 13px; line-height: 1.35;
+    }
+    .details-list dt { color: var(--muted); }
+    .details-list dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+    .settings { border-top: 1px solid var(--line); }
+    .settings summary { padding: 13px 0; font-size: 14px; font-weight: 600; cursor: pointer; }
+    .setting-fields { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px 16px; padding: 0 0 12px; }
+    .setting-fields label { display: grid; align-content: start; min-width: 0; gap: 5px; color: var(--muted); font-size: 13px; }
+    .setting-fields label.toggle { display: flex; align-items: center; gap: 7px; min-height: 40px; }
+    .settings-note, .control-message { margin: 0; font-size: 13px; color: var(--muted); }
+    .control-message { color: #ffb4a8; }
+    .control-message:empty { display: none; }
+    select {
+      width: 100%; min-width: 0; padding: 8px; border: 1px solid #526a78; border-radius: 7px;
+      background: #0f1921; color: var(--ink); font: inherit;
+    }
+    button {
+      padding: 9px 12px; border: 1px solid #526a78; border-radius: 7px;
+      background: #0f1921; color: var(--ink); font: inherit; cursor: pointer;
+    }
+    button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .audio-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .audio-note { color: var(--muted); font-size: 13px; }
+    input { accent-color: var(--accent); }
+    select:focus-visible, input:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    @media (max-width: 660px) {
+      body { padding: 12px; }
+      .page-header, .content { padding-inline: 12px; }
+      .overview { grid-template-columns: minmax(0, 1fr); }
+      .link-metrics, .setting-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (pointer: coarse) {
+      .setting-fields label.toggle, .setting-fields select { min-height: 44px; }
+    }
   </style>
 </head>
 <body>
   <main>
-    <h1>HaLow Camera</h1>
-    <div class="card">
-      <div class="toolbar">
-        <label for="size">Resolution</label>
-        <select id="size">
-          <option value="qvga">320 × 240</option>
-          <option value="vga" selected>640 × 480</option>
-        </select>
-        <span id="status" class="status">Connecting…</span>
+    <header class="page-header">
+      <h1>HaLow Camera</h1>
+      <span id="status" class="status" role="status">Connecting…</span>
+    </header>
+    <div class="content">
+      <section class="link-status" aria-labelledby="link-title">
+        <h2 id="link-title">Link status</h2>
+        <div class="link-metrics">
+          <div class="metric"><span>Signal</span><strong id="rssi">—</strong></div>
+          <div class="metric"><span>AP channel width</span><strong id="channelWidth">—</strong></div>
+          <div class="metric"><span>Received bitrate</span><strong id="rate">0.00 Mb/s</strong></div>
+          <div class="metric"><span>Frame rate</span><strong id="fps">0 fps</strong></div>
+        </div>
+      </section>
+      <div class="overview">
+        <div class="view">
+          <img id="picture" alt="Live camera feed">
+          <div class="view-caption">
+            <span id="sensor" aria-label="Camera sensor">—</span>
+            <span id="actual" aria-label="Image size">—</span>
+          </div>
+        </div>
+        <section class="diagnostics" aria-labelledby="diagnostics-title">
+          <h2 id="diagnostics-title">Radio &amp; device</h2>
+          <dl class="details-list">
+            <div><dt>Primary channel (startup scan)</dt><dd id="channel">—</dd></div>
+            <div><dt>Most-used radio rate</dt><dd id="radioRate">—</dd></div>
+            <div><dt>Peak bitrate</dt><dd id="peak">0.00 Mb/s</dd></div>
+            <div><dt>Frame size</dt><dd id="frameBytes">—</dd></div>
+            <div><dt>Send time</dt><dd id="sendTime">—</dd></div>
+            <div><dt>JPEG setting</dt><dd id="currentQuality">—</dd></div>
+            <div><dt>Radio packets (succeeded / sent)</dt><dd id="radioPackets">—</dd></div>
+            <div><dt>CPU clock</dt><dd id="cpuClock">—</dd></div>
+            <div><dt>Camera clock</dt><dd id="cameraClock">—</dd></div>
+            <div><dt>Autofocus</dt><dd id="autofocus">—</dd></div>
+          </dl>
+        </section>
       </div>
-      <div class="view"><img id="picture" alt="Live camera feed"></div>
-      <div class="metrics">
-        <div class="metric"><span>Received bitrate</span><strong id="rate">0.00 Mb/s</strong></div>
-        <div class="metric"><span>Peak bitrate</span><strong id="peak">0.00 Mb/s</strong></div>
-        <div class="metric"><span>Frames received</span><strong id="fps">0 fps</strong></div>
-        <div class="metric"><span>Image size</span><strong id="actual">—</strong></div>
-      </div>
+      <section class="diagnostics" aria-labelledby="audio-title">
+        <h2 id="audio-title">Microphone audio</h2>
+        <div class="audio-controls" style="margin-top: 10px">
+          <button id="audioToggle" type="button">Start audio</button>
+          <span id="audioStatus" class="audio-note" role="status">Audio is off</span>
+        </div>
+      </section>
+      <details class="settings">
+        <summary>Stream settings</summary>
+        <div class="setting-fields">
+          <label>Resolution
+            <select id="size">
+              <option value="qvga">320 × 240</option>
+              <option value="vga" selected>640 × 480</option>
+            </select>
+          </label>
+          <label>Frame limit
+            <select id="fpsLimit"><option value="5">5 fps</option><option value="10" selected>10 fps</option><option value="15">15 fps</option><option value="30">30 fps</option></select>
+          </label>
+          <label>JPEG quality
+            <select id="quality"><option value="10">High</option><option value="15" selected>Balanced</option><option value="25">Smaller files</option><option value="35">Smallest files</option></select>
+          </label>
+          <label class="toggle"><input id="adaptive" type="checkbox"> Adapt to link</label>
+        </div>
+        <p class="settings-note">Changing stream settings briefly reconnects the feed.</p>
+      </details>
+      <details class="settings">
+        <summary>Image settings</summary>
+        <div class="setting-fields">
+          <label>Brightness <select data-setting="brightness"></select></label>
+          <label>Contrast <select data-setting="contrast"></select></label>
+          <label>Saturation <select data-setting="saturation"></select></label>
+          <label>Exposure compensation <select data-setting="exposure"></select></label>
+          <label class="toggle"><input type="checkbox" data-setting="auto_exposure"> Auto exposure</label>
+          <label class="toggle"><input type="checkbox" data-setting="white_balance"> Auto white balance</label>
+          <label class="toggle"><input type="checkbox" data-setting="mirror"> Mirror</label>
+          <label class="toggle"><input type="checkbox" data-setting="flip"> Flip vertically</label>
+        </div>
+        <p id="controlMessage" class="control-message" role="status"></p>
+      </details>
     </div>
-    <p class="note">Bitrate is measured from bytes received by this browser. Changing resolution briefly reconnects the feed.</p>
   </main>
   <script>
     const picture = document.getElementById('picture');
     const status = document.getElementById('status');
     const size = document.getElementById('size');
+    const fpsLimit = document.getElementById('fpsLimit');
+    const quality = document.getElementById('quality');
+    const adaptive = document.getElementById('adaptive');
     const rate = document.getElementById('rate');
     const peak = document.getElementById('peak');
     const fps = document.getElementById('fps');
     const actual = document.getElementById('actual');
-    let controller, generation = 0, buffer = new Uint8Array(0);
-    let bytes = 0, frames = 0, best = 0, lastImageUrl = null;
+    const sensorNames = {0x26: 'OV2640', 0x3660: 'OV3660', 0x5640: 'OV5640'};
+    const imageControls = [...document.querySelectorAll('[data-setting]')];
+    const controlMessage = document.getElementById('controlMessage');
+    let controlsQueue = Promise.resolve();
+    imageControls.filter(control => control.tagName === 'SELECT').forEach(control => {
+      for (let level = -2; level <= 2; level++) {
+        control.add(new Option(level > 0 ? '+' + level : String(level), String(level)));
+      }
+    });
+    function showControls(values) {
+      imageControls.forEach(control => {
+        const value = values[control.dataset.setting];
+        if (control.type === 'checkbox') control.checked = Boolean(value);
+        else control.value = String(value);
+      });
+    }
+    async function loadControls() {
+      const response = await fetch('/controls', {cache: 'no-store'});
+      if (!response.ok) throw new Error('Could not read camera settings');
+      showControls(await response.json());
+    }
+    imageControls.forEach(control => control.addEventListener('change', () => {
+      const setting = control.dataset.setting;
+      const value = control.type === 'checkbox' ? Number(control.checked) : Number(control.value);
+      controlsQueue = controlsQueue.then(async () => {
+        const params = new URLSearchParams({setting, value: String(value)});
+        const response = await fetch('/controls?' + params, {method: 'POST', cache: 'no-store'});
+        if (!response.ok) throw new Error(await response.text());
+        controlMessage.textContent = '';
+      }).catch(async error => {
+        controlMessage.textContent = 'Setting failed: ' + error.message;
+        try { await loadControls(); } catch (_) {}
+      });
+    }));
+    loadControls().catch(() => { controlMessage.textContent = 'Unable to load camera settings'; });
 
-    function setStatus(message, live) {
+    const audioToggle = document.getElementById('audioToggle');
+    const audioStatus = document.getElementById('audioStatus');
+    let audioController = null;
+    let audioContext = null;
+    audioToggle.addEventListener('click', async () => {
+      if (audioController) {
+        audioController.abort();
+        audioController = null;
+        audioToggle.textContent = 'Start audio';
+        audioStatus.textContent = 'Audio is off';
+        return;
+      }
+      try {
+        audioContext = audioContext || new AudioContext();
+        await audioContext.resume();
+        audioController = new AbortController();
+        audioToggle.textContent = 'Stop audio';
+        audioStatus.textContent = 'Connecting to microphone…';
+        const response = await fetch('http://' + location.hostname + ':81/audio', {signal: audioController.signal});
+        if (!response.ok || !response.body) throw new Error('Microphone stream unavailable');
+        audioStatus.textContent = 'Live · 16 kHz mono';
+        const reader = response.body.getReader();
+        let nextPlayTime = audioContext.currentTime + 0.08;
+        let pendingByte = null;
+        while (audioController && true) {
+          const {value, done} = await reader.read();
+          if (done) break;
+          const combined = new Uint8Array(value.byteLength + (pendingByte ? 1 : 0));
+          if (pendingByte) combined[0] = pendingByte[0];
+          combined.set(value, pendingByte ? 1 : 0);
+          pendingByte = combined.length % 2 ? combined.slice(-1) : null;
+          const completeBytes = combined.length - (combined.length % 2);
+          const samples = new Int16Array(completeBytes / 2);
+          const view = new DataView(combined.buffer, 0, completeBytes);
+          for (let i = 0; i < completeBytes; i += 2) samples[i / 2] = view.getInt16(i, true);
+          const audioBuffer = audioContext.createBuffer(1, samples.length, 16000);
+          const channel = audioBuffer.getChannelData(0);
+          for (let i = 0; i < samples.length; i++) channel[i] = samples[i] / 32768;
+          const source = audioContext.createBufferSource();
+          source.buffer = audioBuffer;
+          source.connect(audioContext.destination);
+          const startAt = Math.max(nextPlayTime, audioContext.currentTime + 0.02);
+          source.start(startAt);
+          nextPlayTime = startAt + audioBuffer.duration;
+        }
+      } catch (error) {
+        if (error.name !== 'AbortError') audioStatus.textContent = 'Audio error: ' + error.message;
+      } finally {
+        audioController = null;
+        audioToggle.textContent = 'Start audio';
+      }
+    });
+
+    let controller, generation = 0;
+    let live = false;
+    let bytes = 0, frames = 0, best = 0, lastImageUrl = null;
+    let lastSample = performance.now();
+
+    function setStatus(message, isLive) {
+      live = isLive;
       status.textContent = message;
-      status.classList.toggle('live', live);
+      status.classList.toggle('live', isLive);
     }
-    function findMarker(data, first, second, from) {
-      for (let i = from; i < data.length - 1; i++) {
-        if (data[i] === first && data[i + 1] === second) return i;
-      }
-      return -1;
+    picture.onload = () => {
+      actual.textContent = picture.naturalWidth + ' × ' + picture.naturalHeight;
+    };
+    function displayFrame(frame) {
+      const url = URL.createObjectURL(new Blob([frame], {type: 'image/jpeg'}));
+      picture.src = url;
+      if (lastImageUrl) URL.revokeObjectURL(lastImageUrl);
+      lastImageUrl = url;
+      frames++;
+      if (!live) setStatus('Live', true);
     }
-    function appendAndDisplay(chunk) {
-      const joined = new Uint8Array(buffer.length + chunk.length);
-      joined.set(buffer);
-      joined.set(chunk, buffer.length);
-      buffer = joined;
-      while (true) {
-        const start = findMarker(buffer, 0xff, 0xd8, 0);
-        if (start < 0) {
-          buffer = buffer.slice(Math.max(0, buffer.length - 1));
-          return;
+    function createFrameReader(onFrame) {
+      // The server sends a Content-Length for each part. Reuse the image buffer between parts.
+      const decoder = new TextDecoder();
+      const header = new Uint8Array(256);
+      const maxFrameSize = 1000000;
+      let image = new Uint8Array(0);
+      let headerLength = 0;
+      let imageLength = 0;
+      let received = 0;
+
+      return chunk => {
+        let offset = 0;
+        while (offset < chunk.length) {
+          if (imageLength === 0) {
+            if (headerLength === header.length) throw new Error('MJPEG header is too long');
+            header[headerLength++] = chunk[offset++];
+            if (headerLength < 4 || header[headerLength - 4] !== 13 ||
+                header[headerLength - 3] !== 10 || header[headerLength - 2] !== 13 ||
+                header[headerLength - 1] !== 10) continue;
+
+            const fields = decoder.decode(header.subarray(0, headerLength));
+            const length = Number(fields.match(/^Content-Length:[ \t]*(\d+)\r?$/im)?.[1]);
+            if (!Number.isInteger(length) || length < 4 || length > maxFrameSize) {
+              throw new Error('Invalid MJPEG frame length');
+            }
+            imageLength = length;
+            headerLength = 0;
+            if (image.length < length) {
+              image = new Uint8Array(Math.min(maxFrameSize, Math.max(length, image.length * 2)));
+            }
+          }
+
+          const count = Math.min(imageLength - received, chunk.length - offset);
+          image.set(chunk.subarray(offset, offset + count), received);
+          offset += count;
+          received += count;
+          if (received === imageLength) {
+            onFrame(image.subarray(0, imageLength));
+            received = 0;
+            imageLength = 0;
+          }
         }
-        const end = findMarker(buffer, 0xff, 0xd9, start + 2);
-        if (end < 0) {
-          buffer = buffer.slice(start);
-          if (buffer.length > 1000000) buffer = new Uint8Array(0);
-          return;
-        }
-        const url = URL.createObjectURL(new Blob([buffer.slice(start, end + 2)], {type: 'image/jpeg'}));
-        const oldUrl = lastImageUrl;
-        picture.onload = () => {
-          actual.textContent = picture.naturalWidth + ' × ' + picture.naturalHeight;
-          if (oldUrl) URL.revokeObjectURL(oldUrl);
-        };
-        picture.src = url;
-        lastImageUrl = url;
-        frames++;
-        setStatus('Live', true);
-        buffer = buffer.slice(end + 2);
-      }
+      };
     }
     async function connect(myGeneration) {
       while (myGeneration === generation) {
-        controller = new AbortController();
-        buffer = new Uint8Array(0);
+        const connection = new AbortController();
+        controller = connection;
+        const readFrames = createFrameReader(displayFrame);
         setStatus('Connecting…', false);
+        let reader;
         try {
-          const response = await fetch('/stream?size=' + size.value, {signal: controller.signal, cache: 'no-store'});
+          const streamUrl = new URL('/stream', location.href);
+          streamUrl.port = '81';
+          streamUrl.search = new URLSearchParams({size: size.value, fps: fpsLimit.value, quality: quality.value, adaptive: adaptive.checked ? '1' : '0'});
+          const response = await fetch(streamUrl, {signal: connection.signal, cache: 'no-store'});
           if (!response.ok || !response.body) throw new Error('Stream unavailable');
-          const reader = response.body.getReader();
+          reader = response.body.getReader();
           while (myGeneration === generation) {
             const result = await reader.read();
-            if (result.done) break;
+            if (result.done || myGeneration !== generation) break;
             bytes += result.value.length;
-            appendAndDisplay(result.value);
+            readFrames(result.value);
           }
-          reader.cancel();
         } catch (error) {
           if (myGeneration === generation) setStatus('Reconnecting…', false);
+        } finally {
+          connection.abort();
+          if (reader) reader.releaseLock();
         }
         await new Promise(resolve => setTimeout(resolve, 1200));
       }
@@ -125,18 +365,46 @@
       bytes = 0;
       frames = 0;
       best = 0;
+      lastSample = performance.now();
       peak.textContent = '0.00 Mb/s';
       connect(generation);
     }
-    size.addEventListener('change', restart);
+    [size, fpsLimit, quality, adaptive].forEach(control => control.addEventListener('change', restart));
+    async function updateStats() {
+      try {
+        const response = await fetch('/stats', {cache: 'no-store'});
+        if (!response.ok) throw new Error('Stats unavailable');
+        const data = await response.json();
+        document.getElementById('channel').textContent = data.frequency_hz ? (data.channel ? data.channel + ' · ' : '') + (data.frequency_hz / 1000000).toFixed(1) + ' MHz' : '—';
+        document.getElementById('channelWidth').textContent = data.width_mhz ? data.width_mhz + ' MHz' : '—';
+        document.getElementById('sensor').textContent = sensorNames[data.sensor_pid] ||
+          (data.sensor_pid ? '0x' + data.sensor_pid.toString(16).toUpperCase() : '—');
+        document.getElementById('autofocus').textContent = data.autofocus;
+        document.getElementById('cpuClock').textContent = data.cpu_mhz + ' MHz';
+        document.getElementById('cameraClock').textContent = data.camera_mhz + ' MHz';
+        document.getElementById('rssi').textContent = data.rssi === null ? '—' : data.rssi + ' dBm';
+        document.getElementById('frameBytes').textContent = data.frame_bytes ? (data.frame_bytes / 1024).toFixed(1) + ' KB' : '—';
+        document.getElementById('sendTime').textContent = data.frame_bytes ? data.send_ms + ' ms' : '—';
+        document.getElementById('currentQuality').textContent = data.frame_bytes ? data.quality : '—';
+        document.getElementById('radioRate').textContent = data.rate ? 'MCS ' + data.rate.mcs + ', ' + data.rate.bandwidth_mhz + ' MHz' : '—';
+        document.getElementById('radioPackets').textContent = data.tx_success + ' / ' + data.tx_sent;
+      } catch (error) {
+        ['channel', 'channelWidth', 'sensor', 'autofocus', 'cpuClock', 'cameraClock', 'rssi', 'frameBytes', 'sendTime', 'currentQuality', 'radioRate', 'radioPackets'].forEach(id => document.getElementById(id).textContent = '—');
+      }
+    }
+    updateStats();
+    setInterval(updateStats, 5000);
     setInterval(() => {
-      const mbps = bytes * 8 / 1000000;
+      const now = performance.now();
+      const elapsed = (now - lastSample) / 1000;
+      lastSample = now;
+      const mbps = bytes * 8 / 1000000 / elapsed;
       rate.textContent = mbps.toFixed(2) + ' Mb/s';
       if (mbps > best) {
         best = mbps;
         peak.textContent = best.toFixed(2) + ' Mb/s';
       }
-      fps.textContent = frames + ' fps';
+      fps.textContent = (frames / elapsed).toFixed(1) + ' fps';
       bytes = 0;
       frames = 0;
     }, 1000);
