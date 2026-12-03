@@ -46,8 +46,8 @@ The default is 10 fps, quality 15, and adaptation disabled.
 The page also includes a **Start audio** control for live microphone audio from
 the XIAO ESP32-S3 Sense expansion board. Audio uses the onboard PDM microphone
 on GPIO 41/42 and streams as 16 kHz, 16-bit mono PCM alongside the camera feed.
-Browsers require a user click before playing audio. One audio listener can be
-connected at a time.
+Browsers require a user click before playing audio. The microphone stream uses
+port 82 and supports one listener at a time alongside video on port 81.
 
 The portal prompts for a password before showing camera controls or starting
 video/audio streams. Sign in with the initial password `halow123`; the first

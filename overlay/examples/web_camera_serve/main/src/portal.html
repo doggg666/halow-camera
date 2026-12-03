@@ -334,52 +334,76 @@
 
     const audioToggle = document.getElementById('audioToggle');
     const audioStatus = document.getElementById('audioStatus');
+    const audioSampleRate = 16000;
     let audioController = null;
-    let audioContext = null;
     audioToggle.addEventListener('click', async () => {
       if (audioController) {
         audioController.abort();
-        audioController = null;
-        audioToggle.textContent = 'Start audio';
-        audioStatus.textContent = 'Audio is off';
         return;
       }
+      const connection = new AbortController();
+      audioController = connection;
+      audioToggle.textContent = 'Stop audio';
+      audioStatus.textContent = 'Connecting to microphone…';
+      let reader;
       try {
-        audioContext = audioContext || new AudioContext();
-        await audioContext.resume();
-        audioController = new AbortController();
-        audioToggle.textContent = 'Stop audio';
-        audioStatus.textContent = 'Connecting to microphone…';
-        const response = await fetch('http://' + location.hostname + ':82/audio', {signal: audioController.signal, credentials: 'include'});
+        const context = new AudioContext();
+        connection.signal.addEventListener('abort', () => {
+          context.close().catch(() => {});
+        }, {once: true});
+        await context.resume();
+        const url = new URL('/audio', location.href);
+        url.port = '82';
+        const response = await fetch(url, {signal: connection.signal, credentials: 'include'});
         if (!response.ok || !response.body) throw new Error('Microphone stream unavailable');
+        reader = response.body.getReader();
+        let nextPlayTime = context.currentTime + 0.08;
+        let pendingLowByte = null;
         audioStatus.textContent = 'Live · 16 kHz mono';
-        const reader = response.body.getReader();
-        let nextPlayTime = audioContext.currentTime + 0.08;
-        let pendingByte = null;
-        while (audioController && true) {
+        while (!connection.signal.aborted) {
           const {value, done} = await reader.read();
-          if (done) break;
-          const combined = new Uint8Array(value.byteLength + (pendingByte ? 1 : 0));
-          if (pendingByte) combined[0] = pendingByte[0];
-          combined.set(value, pendingByte ? 1 : 0);
-          pendingByte = combined.length % 2 ? combined.slice(-1) : null;
-          const completeBytes = combined.length - (combined.length % 2);
-          const samples = new Int16Array(completeBytes / 2);
-          const view = new DataView(combined.buffer, 0, completeBytes);
-          for (let i = 0; i < completeBytes; i += 2) samples[i / 2] = view.getInt16(i, true);
-          const audioBuffer = audioContext.createBuffer(1, samples.length, 16000);
-          const channel = audioBuffer.getChannelData(0);
-          for (let i = 0; i < samples.length; i++) channel[i] = samples[i] / 32768;
-          const source = audioContext.createBufferSource();
-          source.buffer = audioBuffer;
-          source.connect(audioContext.destination);
-          const startAt = Math.max(nextPlayTime, audioContext.currentTime + 0.02);
+          if (connection.signal.aborted) break;
+          if (done) throw new Error('Microphone stream ended');
+          if (!value.length) continue;
+
+          const firstLowByte = pendingLowByte;
+          const prefixLength = firstLowByte === null ? 0 : 1;
+          const byteCount = value.length + prefixLength;
+          pendingLowByte = byteCount % 2 ? value[value.length - 1] : null;
+          const sampleCount = Math.floor(byteCount / 2);
+
+          // Keep queued playback within 250 ms when the network delivers a burst.
+          const now = context.currentTime;
+          const startAt = Math.max(nextPlayTime, now + 0.02);
+          const availableSamples = Math.floor((now + 0.25 - startAt) * audioSampleRate);
+          const count = Math.min(availableSamples, sampleCount);
+          if (count <= 0 || context.state !== 'running') continue;
+
+          const buffer = context.createBuffer(1, count, audioSampleRate);
+          const channel = buffer.getChannelData(0);
+          const view = new DataView(value.buffer, value.byteOffset, value.byteLength);
+          // Decode the newest samples directly. A negative offset joins a split sample.
+          let offset = (sampleCount - count) * 2 - prefixLength;
+          let index = 0;
+          if (offset < 0) {
+            channel[index++] = ((view.getInt8(0) << 8) + firstLowByte) / 32768;
+            offset = 1;
+          }
+          for (; index < count; index++, offset += 2) {
+            channel[index] = view.getInt16(offset, true) / 32768;
+          }
+          const source = context.createBufferSource();
+          source.buffer = buffer;
+          source.connect(context.destination);
           source.start(startAt);
-          nextPlayTime = startAt + audioBuffer.duration;
+          nextPlayTime = startAt + buffer.duration;
         }
       } catch (error) {
-        if (error.name !== 'AbortError') audioStatus.textContent = 'Audio error: ' + error.message;
+        if (!connection.signal.aborted) audioStatus.textContent = 'Audio error: ' + error.message;
       } finally {
+        if (connection.signal.aborted) audioStatus.textContent = 'Audio is off';
+        connection.abort();
+        if (reader) reader.releaseLock();
         audioController = null;
         audioToggle.textContent = 'Start audio';
       }
@@ -495,8 +519,10 @@
     }
     [size, fpsLimit, quality, adaptive].forEach(control => control.addEventListener('change', restart));
     async function updateStats() {
+      const request = new AbortController();
+      const timeout = setTimeout(() => request.abort(), 5000);
       try {
-        const response = await fetch('/stats', {cache: 'no-store'});
+        const response = await fetch('/stats', {cache: 'no-store', signal: request.signal});
         if (!response.ok) throw new Error('Stats unavailable');
         const data = await response.json();
         document.getElementById('channel').textContent = data.frequency_hz ? (data.channel ? data.channel + ' · ' : '') + (data.frequency_hz / 1000000).toFixed(1) + ' MHz' : '—';
@@ -514,12 +540,14 @@
         document.getElementById('radioPackets').textContent = data.tx_success + ' / ' + data.tx_sent;
       } catch (error) {
         ['channel', 'channelWidth', 'sensor', 'autofocus', 'cpuClock', 'cameraClock', 'rssi', 'frameBytes', 'sendTime', 'currentQuality', 'radioRate', 'radioPackets'].forEach(id => document.getElementById(id).textContent = '—');
+      } finally {
+        clearTimeout(timeout);
+        setTimeout(updateStats, 5000);
       }
     }
     function startPortal() {
       loadControls().catch(() => { controlMessage.textContent = 'Unable to load camera settings'; });
       updateStats();
-      setInterval(updateStats, 5000);
       setInterval(() => {
       const now = performance.now();
       const elapsed = (now - lastSample) / 1000;
